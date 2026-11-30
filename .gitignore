@@ -1,0 +1,15 @@
+.env
+.env.*
+.provider-keys.json
+.provider-keys-*
+!.env.example
+node_modules/
+.npm-cache/
+.cache/
+dist/
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.tsbuildinfo
+
