@@ -1,0 +1,38 @@
+services:
+  backend:
+    build: ./backend
+    init: true
+    restart: unless-stopped
+    # Nginx shares this network namespace. FastAPI stays on its loopback.
+    ports:
+      - "127.0.0.1:18765:8080"
+    env_file: ./backend/.env
+    environment:
+      CORS_ORIGINS: '["http://localhost:18765","http://127.0.0.1:18765"]'
+      LLM_LEDGER_PATH: /var/lib/news/llm.sqlite3
+      PROVIDER_KEYS_PATH: /var/lib/news/.provider-keys.json
+    volumes:
+      - news_state:/var/lib/news
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 10s
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    network_mode: "service:backend"
+    depends_on:
+      backend:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+volumes:
+  news_state:
