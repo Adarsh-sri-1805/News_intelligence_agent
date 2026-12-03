@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
     gemini_model: Literal["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"] = "gemini-3.1-flash-lite"
+    gemini_assistant_fallback_model: Literal["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"] | None = None
     groq_model: Literal["openai/gpt-oss-20b", "openai/gpt-oss-120b"] = "openai/gpt-oss-20b"
     gemini_quota: Quota = Field(default_factory=Quota)
     groq_quota: Quota = Field(default_factory=Quota)

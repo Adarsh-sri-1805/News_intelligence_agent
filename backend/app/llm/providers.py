@@ -39,13 +39,13 @@ def normalize_error(status, response=None, error_details=None):
         if daily and (duration := re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", reset)):
             hours, minutes, seconds = (float(part or 0) for part in duration.groups())
             retry_after = max(retry_after or 0, hours * 3600 + minutes * 60 + seconds) or None
-    if status == 429 and isinstance(error_details, dict):
+    if isinstance(error_details, dict):
         error = error_details.get("error", {})
         details = error.get("details") if isinstance(error, dict) else None
         for detail in details if isinstance(details, list) else ():
             if not isinstance(detail, dict):
                 continue
-            if detail.get("@type") == "type.googleapis.com/google.rpc.QuotaFailure":
+            if status == 429 and detail.get("@type") == "type.googleapis.com/google.rpc.QuotaFailure":
                 violations = detail.get("violations")
                 daily |= isinstance(violations, list) and any(
                     "perday" in re.sub(r"[^a-z]", "", str(violation.get("quotaId", "")).lower())
@@ -97,6 +97,9 @@ class GeminiProvider:
         self.key = key
         self.model = model
         self.timeout = timeout
+
+    def for_model(self, model):
+        return GeminiProvider(self.key, model, self.timeout)
 
     async def generate(self, system, payload, schema, output_tokens):
         from google import genai

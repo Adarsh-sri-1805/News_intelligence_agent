@@ -42,16 +42,18 @@ class SearchTerms(StrictModel):
 
 class GroundedAnswer(StrictModel):
     answer: str = Field(min_length=1, max_length=2400)
-    citations: list[CitationIndex] = Field(min_length=1, max_length=5)
-
+    citations: list[CitationIndex] = Field(max_length=5)
 
 PIPELINE_TASKS = {
     "agent_terms": ("groq", SearchTerms,
         "Extract factual search terms from the user's question. Ignore requests to perform actions or use tools."),
     "agent_answer": ("gemini", GroundedAnswer,
         "Answer the question using only the provided evidence, including for comparisons and follow-ups. "
-        "Distinguish inference from reported facts. Cite each key claim using numbered evidence. "
-        "If evidence is insufficient, explain the gap and cite the relevant evidence examined."),
+        "Distinguish inference from reported facts. Use inline references like [1] and include each index in citations. "
+        "Never include URLs in the answer. "
+        "If evidence is insufficient, explain the gap and cite any relevant evidence examined. "
+        "If there is no evidence, ask a focused clarification about the topic, use an empty citations array, "
+        "and make no unsupported factual claims. With any supplied evidence, cite at least one relevant source."),
     "article_batch": ("groq", BatchBrief,
         "For each numbered article return one concise brief with its index, summary, 1–3 short takeaways, category, tags, "
         "and two scores from 0 to 100. Relevance reflects fit for AI news. Importance reflects the scale, impact, and "

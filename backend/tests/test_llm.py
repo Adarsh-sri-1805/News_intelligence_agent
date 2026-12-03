@@ -43,6 +43,59 @@ def article(id="a" * 32, title="AI news"):
     )
 
 
+def test_assistant_retries_invalid_citations_within_gemini_budget(tmp_path):
+    async def run():
+        router = LLMRouter(settings(tmp_path, assistant_gemini_daily_requests=2))
+        provider = MockProvider(
+            {"answer": "The source reported a release [2].", "citations": [1]},
+            {"answer": "The source reported a release [1].", "citations": [1]},
+        )
+        router.providers["gemini"].provider = provider
+        payload = {"question": "What was released?"}
+        result = await router.run_agent("agent_answer", payload, 1)
+        assert result.citations == [1]
+        assert len(provider.calls) == 2
+        with pytest.raises(LLMError) as exhausted:
+            await router.run_agent("agent_answer", payload, 1)
+        assert exhausted.value.code == 429 and exhausted.value.daily
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status,uses_alternate", [(503, True), (504, True), (429, False), (403, False)])
+def test_assistant_gemini_model_failover_respects_retry_and_quota(tmp_path, status, uses_alternate):
+    class Primary(GeminiProvider):
+        def __init__(self):
+            self.alternate = MockProvider({"answer": "Which model interests you?", "citations": []})
+            self.switched = []
+
+        async def generate(self, *args):
+            raise ProviderError(status=status, retry_after=30 if status == 429 else None)
+
+        def for_model(self, model):
+            self.switched.append(model)
+            return self.alternate
+
+    async def run():
+        router = LLMRouter(settings(tmp_path, gemini_assistant_fallback_model="gemini-3.5-flash-lite",
+                                    assistant_gemini_daily_requests=2))
+        provider = Primary()
+        router.providers["gemini"].provider = provider
+        if uses_alternate:
+            result = await router.run_agent("agent_answer", {"question": "AI models?"}, 0)
+            assert result.answer == "Which model interests you?"
+            assert provider.switched == ["gemini-3.5-flash-lite"]
+            assert (await router.metrics())[1].requests_today == 2
+        else:
+            with pytest.raises(LLMError) as failure:
+                await router.run_agent("agent_answer", {"question": "AI models?"}, 0)
+            assert failure.value.code == (429 if status == 429 else 503)
+            assert not provider.switched
+            assert (await router.metrics())[1].requests_today == 1
+
+    asyncio.run(run())
+
+
 def test_routes_validates_and_coalesces_evidence_only_requests(tmp_path):
     async def run():
         router = LLMRouter(settings(tmp_path, groq_api_key=SecretStr("test"), gemini_api_key=SecretStr("test")))
@@ -186,7 +239,7 @@ def test_provider_timeout_is_charged_and_conversation_stays_on_gemini(tmp_path):
         router.providers["gemini"].provider = NeverCompletes()
         alternate = MockProvider()
         router.providers["groq"].provider = alternate
-        with pytest.raises(LLMError, match="provider request failed"):
+        with pytest.raises(LLMError, match="provider timed out"):
             await router.run(AnalysisRequest(task="conversation", question="What is AI?"), [])
         stats = (await router.metrics())[1]
         assert stats.requests_today == stats.failed_requests_today == 1

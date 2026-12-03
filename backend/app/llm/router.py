@@ -11,6 +11,7 @@ from typing import Protocol
 from pydantic import ValidationError
 
 from app.llm.config import Quota
+from app.llm import guardrails
 from app.llm.ledger import Ledger, QuotaExceeded
 from app.llm.models import ARTICLE_TASKS, AnalysisRequest, AnalysisResponse, Insight, ProviderMetrics
 from app.llm.pipeline_models import BatchBrief, PIPELINE_TASKS
@@ -39,7 +40,7 @@ INSTRUCTIONS = (
 )
 FALLBACK_TASKS = set(ARTICLE_TASKS) | {"reasoning", "research", "comparison"}
 MAX_PAYLOAD_BYTES = 4600
-PIPELINE_VERSION = "1"
+PIPELINE_VERSION = guardrails.POLICY_VERSION
 EXPLANATION_TASKS = {"technical_explanation", "simplified_explanation"}
 MAX_INLINE_RATE_LIMIT_WAIT = 5
 DAILY_QUOTA_MESSAGE = "The AI daily quota is used up. Try again after it resets."
@@ -100,10 +101,22 @@ class LLMRouter:
 
     @staticmethod
     def evidence(articles):
-        return [
-            {"index": index, "source": article.source[:120], "title": article.title, "excerpt": article.description[:550]}
-            for index, article in enumerate(articles, 1)
-        ]
+        try:
+            return [
+                {"index": index, "source": guardrails.context_text(article.source)[:120],
+                 "title": guardrails.context_text(article.title), "excerpt": guardrails.context_text(article.description)[:550]}
+                for index, article in enumerate(articles, 1)
+            ]
+        except guardrails.GuardrailViolation as exc:
+            raise LLMError(exc.status, exc.message) from None
+
+    @staticmethod
+    def encode_payload(data):
+        try:
+            guarded = guardrails.model_payload(data)
+        except guardrails.GuardrailViolation as exc:
+            raise LLMError(exc.status, exc.message) from None
+        return json.dumps(guarded, ensure_ascii=False, separators=(",", ":"))
 
     async def run_pipeline(self, task, articles):
         name, _, _ = PIPELINE_TASKS[task]
@@ -111,7 +124,7 @@ class LLMRouter:
         for item in evidence:
             for field, budget in (("source", 100), ("title", 260), ("excerpt", 450)):
                 item[field] = item[field].encode()[:budget].decode(errors="ignore")
-        payload = json.dumps({"untrusted_articles": evidence}, ensure_ascii=False, separators=(",", ":"))
+        payload = self.encode_payload({"untrusted_articles": evidence})
         if len(payload.encode()) > MAX_PAYLOAD_BYTES:
             raise LLMError(422, "Combined article evidence is too large")
         allow_groq = task in EXPLANATION_TASKS and self.settings.explanation_groq_fallback_enabled
@@ -152,7 +165,7 @@ class LLMRouter:
 
     async def run_agent(self, task, payload, evidence_count):
         name, _, _ = PIPELINE_TASKS[task]
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        data = self.encode_payload(payload)
         if len(data.encode()) > MAX_PAYLOAD_BYTES:
             raise LLMError(422, "Assistant context is too large")
         return await self._call(name, task, data, evidence_count, cache=False, fallback=False,
@@ -165,7 +178,7 @@ class LLMRouter:
             "conversation_history": [turn.model_dump() for turn in request.history],
             "untrusted_articles": self.evidence(articles),
         }
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        payload = self.encode_payload(data)
         if len(payload.encode()) > MAX_PAYLOAD_BYTES:
             raise LLMError(422, "Combined input is too large. Reduce the question, history, or number of articles.")
 
@@ -224,7 +237,7 @@ class LLMRouter:
         runtime = self.providers[name]
         quota = runtime.quota
         if runtime.provider is None:
-            raise LLMError(503, "The required AI provider is disabled", fallback=True)
+            raise LLMError(503, f"The required AI provider is disabled. Configure the {name.title()} API key.", fallback=True)
         if runtime.admitted >= quota.concurrency + quota.queue_size:
             raise LLMError(429, "Analysis queue is full", fallback=True, retry_after=1)
 
@@ -258,17 +271,25 @@ class LLMRouter:
         # Include framing overhead and the full output allowance.
         charge = len((system + payload + json.dumps(schema)).encode()) + output_tokens + 256
 
-        for attempt in range(self.settings.llm_attempts):
+        attempts = 1 if task == "agent_terms" else self.settings.llm_attempts
+        provider = {"gemini": "Gemini", "groq": "Groq"}[name]
+        adapter = runtime.provider
+        active_model = runtime.model
+        alternate_model = self.settings.gemini_assistant_fallback_model if task == "agent_answer" else None
+        last_upstream_status = None
+        for attempt in range(attempts):
             if (cooldown := runtime.cooldown_until - monotonic()) > 0:
-                message = DAILY_QUOTA_MESSAGE if runtime.daily_cooldown else "The AI provider is busy. Try again shortly."
+                message = DAILY_QUOTA_MESSAGE if runtime.daily_cooldown else f"{provider} is rate limiting requests. Try again shortly."
                 raise LLMError(429, message, fallback=True, retry_after=ceil(cooldown), daily=runtime.daily_cooldown)
             try:
                 reservation = await self.ledger.reserve(name, runtime.quota, charge, fallback, pipeline_limit, assistant_limit)
             except QuotaExceeded as exc:
                 message = (
-                    "The AI daily quota is used up. Try again after 00:00 UTC."
-                    if exc.daily else "The AI quota for this minute is full. Try again shortly."
+                    f"The local {provider} daily quota is used up. Try again after 00:00 UTC."
+                    if exc.daily else f"The local {provider} rolling minute quota is reached. Try again shortly."
                 )
+                if last_upstream_status is not None:
+                    message = f"{provider} returned HTTP {last_upstream_status}. {message}"
                 raise LLMError(429, message, fallback=True, retry_after=exc.retry_after, daily=exc.daily) from None
 
             started = monotonic()
@@ -278,42 +299,75 @@ class LLMRouter:
             backoff = self.settings.llm_backoff_seconds * 2**attempt * random.uniform(0.8, 1.2)
             try:
                 async with asyncio.timeout(self.settings.llm_timeout_seconds):
-                    completion = await runtime.provider.generate(system, payload, schema, output_tokens)
+                    completion = await adapter.generate(system, payload, schema, output_tokens)
                 usage = completion.usage
                 result = result_model.model_validate_json(completion.text)
-                if hasattr(result, "citations") and any(index > article_count for index in result.citations):
-                    raise LLMError(502, "AI response referenced unknown evidence")
+                guardrails.output(result.model_dump())
+                if hasattr(result, "citations"):
+                    if task == "agent_answer" and article_count and not result.citations:
+                        raise LLMError(502, "Gemini did not cite the supplied evidence.")
+                    try:
+                        guardrails.validate_citations(getattr(result, "answer", ""), result.citations, article_count)
+                    except guardrails.GuardrailViolation as exc:
+                        raise LLMError(exc.status, exc.message) from None
                 if isinstance(result, BatchBrief) and sorted(brief.index for brief in result.articles) != list(range(1, article_count + 1)):
                     raise LLMError(502, "AI response did not cover each article exactly once")
                 ok = True
                 if pipeline_task:
                     return result
                 return AnalysisResponse(task=task, provider=name, model=runtime.model, result=result)
+            except guardrails.GuardrailViolation as exc:
+                error = "Output blocked by guardrails"
+                raise LLMError(exc.status, exc.message) from None
             except ValidationError:
                 error = "Invalid response format"
-                raise LLMError(502, "AI response did not match the required format") from None
+                if task != "agent_answer" or attempt + 1 == attempts:
+                    raise LLMError(502, "AI response did not match the required format") from None
             except LLMError:
                 error = "Invalid response evidence"
-                raise
+                if task != "agent_answer" or attempt + 1 == attempts:
+                    raise
             except (ProviderError, TimeoutError) as exc:
                 status = exc.status if isinstance(exc, ProviderError) else None
+                last_upstream_status = status
                 error = f"HTTP {status}" if status else "Timeout" if isinstance(exc, TimeoutError) else "Connection error"
                 if status == 429:
                     runtime.daily_cooldown = exc.daily
                     if exc.daily:
                         error = "HTTP 429 ? Daily provider quota"
                     delay = max(1, backoff, exc.retry_after or 0)
-                    retry = not exc.daily and delay <= MAX_INLINE_RATE_LIMIT_WAIT and attempt + 1 < self.settings.llm_attempts
+                    retry = not exc.daily and delay <= MAX_INLINE_RATE_LIMIT_WAIT and attempt + 1 < attempts
                     if not retry and exc.retry_after is None:
                         delay = max(delay, 60)
                     runtime.cooldown_until = monotonic() + delay
                     if not retry:
-                        message = DAILY_QUOTA_MESSAGE if exc.daily else "The AI provider is busy. Try again shortly."
+                        message = DAILY_QUOTA_MESSAGE if exc.daily else f"{provider} is rate limiting requests. Try again shortly."
                         raise LLMError(429, message, fallback=True, retry_after=ceil(delay), daily=exc.daily) from None
                     backoff = delay
-                elif not (isinstance(exc, TimeoutError) or exc.transient) or attempt + 1 == self.settings.llm_attempts:
+                else:
                     transient = isinstance(exc, TimeoutError) or exc.transient
-                    raise LLMError(503, "AI provider request failed", fallback=transient) from None
+                    retry_after = exc.retry_after if isinstance(exc, ProviderError) else None
+                    if transient and attempt + 1 < attempts and (retry_after is None or retry_after <= MAX_INLINE_RATE_LIMIT_WAIT):
+                        backoff = max(backoff, retry_after or 0)
+                        if alternate_model and active_model != alternate_model and isinstance(adapter, GeminiProvider):
+                            adapter = adapter.for_model(alternate_model)
+                            active_model = alternate_model
+                    else:
+                        if isinstance(exc, TimeoutError):
+                            message = f"The {provider} provider timed out. Try again shortly."
+                        elif status in {401, 403}:
+                            message = f"{provider} rejected the API credentials or project access (HTTP {status})."
+                        elif status == 404:
+                            message = f"{provider} could not find the configured model ({active_model}, HTTP 404)."
+                        elif status:
+                            message = f"{provider} returned HTTP {status} for this request."
+                        else:
+                            message = f"The backend could not connect to {provider}."
+                        raise LLMError(503 if transient or status in {401, 403, 404} else 502, message,
+                                       fallback=transient, retry_after=ceil(retry_after) if retry_after else None) from None
+            except asyncio.CancelledError:
+                error = "Cancelled before provider completion"
+                raise
             finally:
                 await self.ledger.finish(reservation, ok, (monotonic() - started) * 1000, usage, task, error)
             await asyncio.sleep(backoff)

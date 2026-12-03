@@ -5,7 +5,8 @@ export async function localFetch(path: string, options: RequestInit = {}) {
   headers.set("X-Local-Client", "1")
   const response = await fetch(`${apiBase}${path}`, { ...options, headers, cache: "no-store" })
   if (!response.ok) {
-    const message = response.status === 429 ? "Request limit reached. Try again later." :
+    const detail = (await response.json().catch(() => null))?.detail
+    const message = typeof detail === "string" ? detail : response.status === 429 ? "Request limit reached. Try again later." :
       response.status === 503 ? "Local storage or provider unavailable. Check backend setup." : "Request could not be completed."
     throw new Error(message)
   }

@@ -7,7 +7,9 @@ import { localFetch } from "@/lib/api"
 type Source = { title: string; url: string; index?: number }
 type Answer = { answer: string; generated: boolean; citations: Source[] }
 type Turn = Answer & { id: string; thread_id: string; question: string; created_at?: string }
-type StreamEvent = { event: "progress"; message: string } | { event: "answer"; result: Answer; saved: boolean } | { event: "error"; message: string }
+type StreamEvent = { event: "progress" | "notice"; message: string } |
+  { event: "answer"; result: Answer; saved: boolean; question: string } |
+  { event: "error"; message: string; retry_after?: number | null }
 const suggestions = ["Compare recent AI model releases", "What are the latest developments in AI security?", "Explain AI coding agents in simple terms"]
 
 function validUrl(value: string) {
@@ -20,8 +22,10 @@ function Chat({ initialQuestion, articleIds }: { initialQuestion: string; articl
   const [question, setQuestion] = useState(initialQuestion)
   const [selectedArticles, setSelectedArticles] = useState<string[] | undefined>(articleIds.length ? articleIds : undefined)
   const [web, setWeb] = useState(false)
+  const [searchQuery, setSearchQuery] = useState("")
   const [working, setWorking] = useState("")
   const [error, setError] = useState("")
+  const [notice, setNotice] = useState("")
   const [loaded, setLoaded] = useState(false)
   const [historyUnavailable, setHistoryUnavailable] = useState(false)
   const [historyRevision, setHistoryRevision] = useState(0)
@@ -52,15 +56,17 @@ function Chat({ initialQuestion, articleIds }: { initialQuestion: string; articl
   async function send(event: FormEvent) {
     event.preventDefault()
     const text = question.trim()
-    if (!text || working || !loaded) return
+    if (!text || working || !loaded || (web && !searchQuery.trim())) return
     setError("")
+    setNotice("")
     setWorking("Sending question…")
     const controller = new AbortController()
     activeRequest.current = controller
     try {
       const response = await localFetch("/assistant/ask", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
-        body: JSON.stringify({ question: text, web, thread_id: thread, article_ids: selectedArticles }),
+        body: JSON.stringify({ question: text, web, approved_query: web ? searchQuery : undefined,
+          thread_id: thread, article_ids: selectedArticles }),
       })
       if (!response.body) throw new Error("Streaming is unavailable in this browser.")
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
@@ -68,12 +74,19 @@ function Chat({ initialQuestion, articleIds }: { initialQuestion: string; articl
       let completed = false
       function handle(line: string) {
         const update: StreamEvent = JSON.parse(line)
-        if (update.event === "error") throw new Error(update.message)
+        if (update.event === "error") {
+          const retry = update.retry_after
+          const wait = retry ? ` Try again in about ${retry < 60 ? `${retry} seconds` : `${Math.ceil(retry / 60)} minutes`}.` : ""
+          throw new Error(update.message + wait)
+        }
         if (update.event === "progress") setWorking(update.message)
+        if (update.event === "notice") setNotice(update.message)
         if (update.event === "answer") {
           completed = true
-          setTurns(previous => [...previous, { ...update.result, id: crypto.randomUUID(), thread_id: thread, question: text }])
+          setTurns(previous => [...previous, { ...update.result, id: crypto.randomUUID(), thread_id: thread, question: update.question }])
           setQuestion("")
+          setWeb(false)
+          setSearchQuery("")
           if (!update.saved) setError("This answer could not be saved to history.")
         }
       }
@@ -131,10 +144,18 @@ function Chat({ initialQuestion, articleIds }: { initialQuestion: string; articl
         <label className="sr-only" htmlFor="assistant-question">Question</label>
         <textarea id="assistant-question" rows={3} maxLength={800} value={question} onChange={event => setQuestion(event.target.value)} placeholder="Ask a question about AI news…" />
         <div className="assistant-toolbar">
-          <label title="Sends search terms from your question to Tavily"><input type="checkbox" checked={web} onChange={event => setWeb(event.target.checked)} /> Allow web research</label>
-          <Button type="submit" disabled={!question.trim() || !!working || !loaded}><Send />Send</Button>
+          <label><input type="checkbox" disabled={!!working} checked={web} onChange={event => setWeb(event.target.checked)} /> Allow web research</label>
+          <Button type="submit" disabled={!question.trim() || !!working || !loaded || (web && !searchQuery.trim())}>
+            <Send />{web ? "Approve query and send" : "Send"}
+          </Button>
         </div>
+        {web && <label>
+          Exact query to send to Tavily if collected sources are insufficient
+          <input className="w-full rounded-md border border-input bg-background p-2" value={searchQuery}
+            maxLength={180} disabled={!!working} onChange={event => setSearchQuery(event.target.value)} />
+        </label>}
         {working && <p role="status">{working}</p>}
+        {notice && <p role="status">{notice}</p>}
         {error && <p role="alert">{error}</p>}
       </form>
     </section>

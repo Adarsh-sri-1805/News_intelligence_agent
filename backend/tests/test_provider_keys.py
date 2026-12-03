@@ -4,6 +4,7 @@ import json
 import httpx
 
 from app.core.config import Settings
+from app.llm.providers import Completion
 from app.main import create_app
 
 LOCAL = {"X-Local-Client": "1"}
@@ -29,8 +30,13 @@ def test_provider_keys_are_write_only_and_activate_immediately(tmp_path):
 
 
 def test_assistant_can_send_when_history_is_unavailable(tmp_path):
+    class Gemini:
+        async def generate(self, *args):
+            return Completion('{"answer":"Which AI news topic would you like to explore?","citations":[]}', None)
+
     async def run():
         app = create_app(Settings(_env_file=None, llm_ledger_path=tmp_path / "usage.sqlite"))
+        app.state.llm.providers["gemini"].provider = Gemini()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
             assert (await client.get("/api/assistant/history", headers=LOCAL)).status_code == 503
             result = await client.post("/api/assistant/ask", headers=LOCAL, json={
